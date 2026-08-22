@@ -1,0 +1,11 @@
+{
+  "appId": "com.cookmate.india",
+  "appName": "CookMate India",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#FFF8F0"
+  }
+}
