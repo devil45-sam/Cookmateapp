@@ -6,7 +6,8 @@
     "androidScheme": "https"
   },
   "android": {
-    "backgroundColor": "#FFF8F0"
+    "backgroundColor": "#FFF8F0",
+    "adjustMarginsForEdgeToEdge": "force"
   },
   "plugins": {
     "StatusBar": {
