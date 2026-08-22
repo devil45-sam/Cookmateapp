@@ -1,0 +1,215 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android-app
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install Android build dependencies
+        run: npm install
+
+      - name: Download live website
+        run: |
+          mkdir -p www
+          curl -sSL https://cookmate-steel.vercel.app/ -o www/index.html
+          echo "Downloaded $(wc -c < www/index.html) bytes"
+
+      - name: Fix relative API calls to absolute URLs
+        run: |
+          python3 - << 'PYEOF'
+          # The app bundles this HTML locally (capacitor://localhost),
+          # so any fetch("/api/...") call must be rewritten to the full
+          # live URL — otherwise it tries to call the phone itself.
+          with open("www/index.html", "r", encoding="utf-8") as f:
+              html = f.read()
+
+          html = html.replace(
+              'fetch("/api/',
+              'fetch("https://cookmate-steel.vercel.app/api/'
+          )
+
+          with open("www/index.html", "w", encoding="utf-8") as f:
+              f.write(html)
+
+          print("Relative API URLs patched to absolute.")
+          PYEOF
+
+      - name: Inject Android wrapper script
+        run: |
+          python3 - << 'PYEOF'
+          with open("www/index.html", "r", encoding="utf-8") as f:
+              html = f.read()
+
+          android_script = '''
+          <script>
+          (function () {
+            if (!window.Capacitor) return;
+
+            // ---------- STATUS BAR (normal, non-overlay) ----------
+            // Keeps the Android status bar (clock, signal, battery)
+            // visible and normal, rather than overlaying app content
+            // on top of it — avoids covering system icons.
+            (function waitForStatusBar(attempts) {
+              attempts = attempts || 0;
+              if (window.Capacitor.Plugins && window.Capacitor.Plugins.StatusBar) {
+                window.Capacitor.Plugins.StatusBar.setOverlaysWebView({ overlay: false });
+                window.Capacitor.Plugins.StatusBar.setStyle({ style: "DARK" });
+              } else if (attempts < 20) {
+                setTimeout(function () { waitForStatusBar(attempts + 1); }, 250);
+              }
+            })();
+
+            // Native-feeling momentum scroll instead of default WebView scroll.
+            const smoothScrollStyle = document.createElement("style");
+            smoothScrollStyle.textContent =
+              "html, body { -webkit-overflow-scrolling: touch; scroll-behavior: smooth; overscroll-behavior-y: contain; }" +
+              "* { -webkit-tap-highlight-color: transparent; }";
+            document.head.appendChild(smoothScrollStyle);
+
+            // ---------- BACK BUTTON HANDLING ----------
+            document.addEventListener("backButton", function (e) {
+              const reviewModal = document.getElementById("reviewModal");
+              if (reviewModal && !reviewModal.classList.contains("hidden")) {
+                closeReview();
+                return;
+              }
+              const recipePanel = document.getElementById("recipePanel");
+              if (recipePanel && !recipePanel.classList.contains("hidden")) {
+                recipePanel.classList.add("hidden");
+                window.scrollTo({ top: 0, behavior: "smooth" });
+                return;
+              }
+              if (window.scrollY > 100) {
+                window.scrollTo({ top: 0, behavior: "smooth" });
+                return;
+              }
+              if (confirm("Exit CookMate India?")) {
+                window.Capacitor.Plugins.App.exitApp();
+              }
+            });
+
+            // ---------- OFFLINE DETECTION ----------
+            function showOfflineBanner() {
+              if (document.getElementById("offlineBanner")) return;
+              const banner = document.createElement("div");
+              banner.id = "offlineBanner";
+              banner.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;background:#b91c1c;color:#fff;text-align:center;padding:10px;font-size:14px;font-family:sans-serif;";
+              banner.textContent = "Internet connection required. Please check your internet connection and try again.";
+              document.body.prepend(banner);
+            }
+            function hideOfflineBanner() {
+              const banner = document.getElementById("offlineBanner");
+              if (banner) banner.remove();
+            }
+            window.addEventListener("online", hideOfflineBanner);
+            window.addEventListener("offline", showOfflineBanner);
+            if (!navigator.onLine) showOfflineBanner();
+
+            // ---------- KEYBOARD HANDLING ----------
+            document.addEventListener("focusin", function (e) {
+              if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") {
+                setTimeout(function () {
+                  e.target.scrollIntoView({ behavior: "smooth", block: "center" });
+                }, 300);
+              }
+            });
+
+            // ---------- NATIVE TEXT-TO-SPEECH OVERRIDE ----------
+            // Android WebView does not support the browser Speech
+            // Synthesis API the website normally uses. Inside the app,
+            // we override speakStep/audioPlay/etc to use Capacitor's
+            // native device TTS engine. The website itself is untouched.
+            function waitForTTS(callback, attempts) {
+              attempts = attempts || 0;
+              if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.TextToSpeech) {
+                callback(window.Capacitor.Plugins.TextToSpeech);
+              } else if (attempts < 20) {
+                setTimeout(function () { waitForTTS(callback, attempts + 1); }, 250);
+              }
+            }
+
+            waitForTTS(function (TTS) {
+              const NATIVE_LANG_CODES = { en: "en-IN", hi: "hi-IN", ta: "ta-IN" };
+
+              // Plain reassignment (no "window." prefix) updates the
+              // same binding the rest of the page already uses, since
+              // these were declared with "function" at the top level
+              // and share this document global scope.
+              speakStep = function (index) {
+                if (typeof recipeSteps === "undefined" || !recipeSteps.length) return;
+                currentStepIndex = Math.max(0, Math.min(index, recipeSteps.length - 1));
+                const text = "Step " + (currentStepIndex + 1) + ". " + recipeSteps[currentStepIndex];
+
+                const stepEl = document.getElementById("currentStepText");
+                if (stepEl) stepEl.textContent = text;
+
+                TTS.speak({
+                  text: text,
+                  lang: NATIVE_LANG_CODES[(typeof state !== "undefined" && state.language) || "en"] || "en-IN",
+                  rate: (typeof speechRate !== "undefined" && speechRate) || 1,
+                  category: "playback"
+                }).then(function () {
+                  if (currentStepIndex < recipeSteps.length - 1) {
+                    speakStep(currentStepIndex + 1);
+                  }
+                }).catch(function (err) {
+                  console.error("Native TTS error:", err);
+                });
+              };
+
+              audioPlay = function () { speakStep(currentStepIndex || 0); };
+              audioPause = function () { TTS.stop(); };
+              audioPrev = function () { TTS.stop(); speakStep((currentStepIndex || 0) - 1); };
+              audioNext = function () { TTS.stop(); speakStep((currentStepIndex || 0) + 1); };
+              audioRepeat = function () { TTS.stop(); speakStep(currentStepIndex || 0); };
+            });
+          })();
+          </script>
+          '''
+
+          html = html.replace("</body>", android_script + "</body>")
+
+          with open("www/index.html", "w", encoding="utf-8") as f:
+              f.write(html)
+
+          print("Android wrapper script injected successfully.")
+          PYEOF
+
+      - name: Add Android platform (first run only)
+        run: npx cap add android || true
+
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cookmate-india-debug-apk
+          path: android-app/android/app/build/outputs/apk/debug/app-debug.apk
